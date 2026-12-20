@@ -30,7 +30,7 @@ import re
 import shlex
 import threading
 import tomllib
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from typing import Any
 
 import packaging.markers
@@ -65,7 +65,20 @@ _COMPANION_PACKAGES: dict[str, tuple[str, str]] = {
     'tracing': ('ops-tracing', 'tracing'),
 }
 
+_SCENARIO, _SCENARIO_SUBDIR = _COMPANION_PACKAGES['testing']
+
+# Packages that depend on ``ops-scenario``, so that a charm can need it without
+# declaring it. Every ``ops-scenario`` release on PyPI pins the matching ``ops``
+# release, so with ``ops`` from git or a local path the resolver finds none that
+# fits, unless ``ops-scenario`` comes from the same source (canonical/hyrum#164).
+_NEEDS_SCENARIO = frozenset({'pytest-interface-tester'})
+
 _SUBDIRECTORY_RE = re.compile(r'[#&]subdirectory=([^&\s]+)')
+
+
+def _needs_scenario(name: str) -> bool:
+    """Is ``name``, in any spelling, a package that depends on ``ops-scenario``?"""
+    return packaging.utils.canonicalize_name(name) in _NEEDS_SCENARIO
 
 
 @dataclasses.dataclass(frozen=True)
@@ -194,8 +207,13 @@ class OpsSource:
             parts.append(f'subdirectory = "{subdir}"')
         return '{ ' + ', '.join(parts) + ' }'
 
-    def poetry_dep_inline(self, *, extras: Sequence[str] = (), subdir: str | None = None) -> str:
-        """Right-hand side for ``pkg = ...`` in ``[tool.poetry.dependencies]``."""
+    def poetry_dep_inline(
+        self, *, extras: Sequence[str] = (), subdir: str | None = None, markers: str | None = None
+    ) -> str:
+        """Right-hand side for ``pkg = ...`` in ``[tool.poetry.dependencies]``.
+
+        ``markers`` is only used for a git or path source.
+        """
         if self.kind == 'pypi':
             if not extras:
                 return f'"{self.specifier}"'
@@ -212,6 +230,8 @@ class OpsSource:
         if extras:
             extras_repr = ', '.join(repr(e) for e in sorted(extras))
             parts.append(f'extras = [{extras_repr}]')
+        if markers:
+            parts.append(f'markers = "{markers}"')
         return '{' + ', '.join(parts) + '}'
 
 
@@ -264,9 +284,12 @@ class OpsSourcePatcher:
             text = include.read_text()
             # Only an include that names ops: appending ops to, say, a lint
             # env's requirements would install it where the charm does not.
-            if include not in snapshots and _requirements_declare_ops(text):
+            # One that needs ops-scenario gets ops anyway, through it.
+            names_ops = _requirements_declare_ops(text)
+            needs_scenario = self.ops.overrides_companions() and _requirements_need_scenario(text)
+            if include not in snapshots and (names_ops or needs_scenario):
                 snapshots[include] = text
-                declares_ops = True
+                declares_ops = declares_ops or names_ops
         try:
             if tox_ini in snapshots:
                 tox_ini.write_text(new_text)
@@ -313,7 +336,7 @@ class OpsSourcePatcher:
             return _patch_pyproject_uv(text, parsed, self.ops, ops_extras)
         if flavour == 'poetry':
             return _patch_pyproject_poetry(text, parsed, self.ops, ops_extras)
-        return _patch_pyproject_pep621(text, self.ops, ops_extras)
+        return _patch_pyproject_pep621(text, parsed, self.ops, ops_extras)
 
     def _patch_path_dependencies(
         self,
@@ -638,6 +661,7 @@ def _patch_requirements_file(path: pathlib.Path, ops: OpsSource) -> None:
     original_lines = path.read_text().splitlines()
     kept: list[str] = []
     ops_extras: set[str] = set()
+    scenario_markers: list[str | None] = []
 
     for raw in original_lines:
         line = raw.split('#', 1)[0].strip()
@@ -664,6 +688,8 @@ def _patch_requirements_file(path: pathlib.Path, ops: OpsSource) -> None:
         if req.name == 'ops':
             ops_extras.update(req.extras)
             continue
+        if _needs_scenario(req.name):
+            scenario_markers.append(_requirement_marker(req))
         # Drop companion packages only when we'll re-add them from the
         # patched source below; for PyPI mode they resolve normally.
         if ops.overrides_companions() and req.name in {
@@ -677,6 +703,9 @@ def _patch_requirements_file(path: pathlib.Path, ops: OpsSource) -> None:
         for extra, (pkg, subdir) in _COMPANION_PACKAGES.items():
             if extra in ops_extras:
                 kept.append(ops.pep508_dep(pkg, subdir=subdir))
+        if scenario_markers and 'testing' not in ops_extras:
+            dep = ops.pep508_dep(_SCENARIO, subdir=_SCENARIO_SUBDIR)
+            kept.append(_with_marker(dep, _shared_marker(scenario_markers)))
 
     path.write_text('\n'.join(kept) + '\n')
 
@@ -705,6 +734,27 @@ def _requirement_names_ops(line: str) -> str | None:
     if req.name == 'ops' or req.name in companions:
         return req.name
     return None
+
+
+def _scenario_requirement(line: str) -> packaging.requirements.Requirement | None:
+    """The requirement ``line`` declares, if it is for a package that needs ``ops-scenario``."""
+    try:
+        req = packaging.requirements.Requirement(line)
+    except packaging.requirements.InvalidRequirement:
+        return None
+    return req if _needs_scenario(req.name) else None
+
+
+def _requirement_marker(req: packaging.requirements.Requirement) -> str | None:
+    return _marker_text(req.marker) if req.marker is not None else None
+
+
+def _requirements_need_scenario(text: str) -> bool:
+    """Does a requirements file declare a package that depends on ``ops-scenario``?"""
+    return any(
+        _scenario_requirement(raw.split('#', 1)[0].strip()) is not None
+        for raw in text.splitlines()
+    )
 
 
 def _requirements_declare_ops(text: str) -> bool:
@@ -739,7 +789,8 @@ def _patch_tox_ini(original: str, ops: OpsSource) -> tuple[str, bool, list[str]]
     by the companions those extras pull in, unless the same ``deps`` declares
     them itself. Without the companions, pip resolves ``ops[testing]`` from
     the patched source and then looks on PyPI for the development version of
-    ``ops-scenario`` that it pins.
+    ``ops-scenario`` that it pins. An entry for a package that depends on
+    ``ops-scenario`` is followed by ``ops-scenario`` in the same way.
 
     Returns the new text, whether ``ops`` or a companion is declared at all,
     and the raw paths of the requirements files that the ``deps`` include.
@@ -752,17 +803,35 @@ def _patch_tox_ini(original: str, ops: OpsSource) -> tuple[str, bool, list[str]]
     # ``out``; added once the block is complete, so that a companion the
     # charm declares further down is rewritten rather than repeated.
     pending: list[tuple[int, str, set[str]]] = []
+    # The same for entries that need ops-scenario, with the entry's marker.
+    pending_scenario: list[tuple[int, str, str | None]] = []
     declared: set[str] = set()
 
     def flush() -> None:
-        for index, lead, extras in reversed(pending):
-            added = [
-                f'{lead}{_tox_escape(ops.pep508_dep(pkg, subdir=subdir))}\n'
-                for extra, (pkg, subdir) in _COMPANION_PACKAGES.items()
-                if extra in extras and pkg not in declared
-            ]
+        additions: list[tuple[int, list[str]]] = [
+            (
+                index,
+                [
+                    f'{lead}{_tox_escape(ops.pep508_dep(pkg, subdir=subdir))}\n'
+                    for extra, (pkg, subdir) in _COMPANION_PACKAGES.items()
+                    if extra in extras and pkg not in declared
+                ],
+            )
+            for index, lead, extras in pending
+        ]
+        scenario_supplied = _SCENARIO in declared or any(
+            'testing' in extras for _, _, extras in pending
+        )
+        if not scenario_supplied:
+            dep = ops.pep508_dep(_SCENARIO, subdir=_SCENARIO_SUBDIR)
+            additions.extend(
+                (index, [f'{lead}{_tox_escape(_with_marker(dep, marker))}\n'])
+                for index, lead, marker in pending_scenario
+            )
+        for index, added in sorted(additions, key=lambda addition: addition[0], reverse=True):
             out[index + 1 : index + 1] = added
         pending.clear()
+        pending_scenario.clear()
         declared.clear()
 
     for raw in original.splitlines(keepends=True):
@@ -800,6 +869,10 @@ def _patch_tox_ini(original: str, ops: OpsSource) -> tuple[str, bool, list[str]]
         name = _requirement_names_ops(entry)
         if name is None:
             out.append(raw)
+            requirement = _scenario_requirement(entry)
+            if requirement is not None and ops.overrides_companions():
+                marker = _requirement_marker(requirement)
+                pending_scenario.append((len(out) - 1, f'{continuation}{prefix}', marker))
             continue
         declares_ops = True
         if name == 'ops':
@@ -1162,12 +1235,20 @@ def _ops_marker(entries: object) -> tuple[bool, str | None]:
             markers.append(_marker_text(req.marker) if req.marker is not None else None)
     if not markers:
         return False, None
+    return True, _shared_marker(markers)
+
+
+def _shared_marker(markers: Sequence[str | None]) -> str | None:
+    """A marker that holds wherever any of ``markers`` does.
+
+    ``None`` is an unconditional entry, which makes the whole thing unconditional.
+    """
     if None in markers:
-        return True, None
+        return None
     unique = list(dict.fromkeys(m for m in markers if m is not None))
     if len(unique) == 1:
-        return True, unique[0]
-    return True, ' or '.join(f'({m})' for m in unique)
+        return unique[0]
+    return ' or '.join(f'({m})' for m in unique)
 
 
 def _prepend_to_array(text: str, section: str, array: str, entries: Sequence[str]) -> str:
@@ -1272,7 +1353,9 @@ def _rewrite_pep508_ops_strings(text: str, ops: OpsSource) -> str:
     return ''.join(out_lines)
 
 
-def _patch_pyproject_pep621(original: str, ops: OpsSource, ops_extras: set[str]) -> str:
+def _patch_pyproject_pep621(
+    original: str, parsed: dict[str, Any], ops: OpsSource, ops_extras: set[str]
+) -> str:
     """Patch a PEP 621 pyproject (non-uv).
 
     Handles deps in any of the standard PEP 621 / PEP 735 locations:
@@ -1297,7 +1380,7 @@ def _patch_pyproject_pep621(original: str, ops: OpsSource, ops_extras: set[str])
             f'dependencies = [\n  "{ops_pep508}",',
             1,
         )
-    return out
+    return _add_scenario_to_pep508_arrays(out, parsed, ops)
 
 
 def _ops_bearing_dep_group_names(parsed: dict[str, Any]) -> list[str]:
@@ -1429,6 +1512,9 @@ def _patch_pyproject_uv(
     for section, array, marker in targets:
         entries = [_with_marker(dep, marker) for dep in companion_direct]
         out = _prepend_to_array(out, section, array, entries)
+    out = _add_scenario_to_pep508_arrays(
+        out, parsed, ops, supplied={(section, array) for section, array, _ in targets}
+    )
 
     # ops HEAD requires Python >=3.10; uv validates against every declared
     # interpreter version, so a lower requires-python causes spurious fails.
@@ -1518,6 +1604,42 @@ def _prepend_to_pep508_array(text: str, table: str, key: str, entries: Sequence[
             done = True
         out_lines.append(raw)
     return ''.join(out_lines)
+
+
+def _add_scenario_to_pep508_arrays(
+    text: str,
+    parsed: dict[str, Any],
+    ops: OpsSource,
+    supplied: Collection[tuple[str, str]] = frozenset(),
+) -> str:
+    """Add ``ops-scenario`` to each PEP 508 array with a package that needs it.
+
+    The companion goes into the same array as the package that needs it, with
+    that entry's marker, so that it is installed with it. An array that lists
+    ``ops-scenario`` or ``ops[testing]`` is left alone, as is one in
+    ``supplied``, which the caller has given the companion already. Only
+    direct declarations count: a package that reaches ``pytest-interface-tester``
+    through another one is not followed.
+    """
+    if not ops.overrides_companions():
+        return text
+    for table, key, entries in _pep508_dep_arrays(parsed):
+        if (table, key) in supplied:
+            continue
+        reqs = list(_pep508_requirements(entries))
+        markers = [_requirement_marker(req) for req in reqs if _needs_scenario(req.name)]
+        has_scenario = any(
+            packaging.utils.canonicalize_name(req.name) == _SCENARIO
+            or (packaging.utils.canonicalize_name(req.name) == 'ops' and 'testing' in req.extras)
+            for req in reqs
+        )
+        if not markers or has_scenario:
+            continue
+        dep = _with_marker(
+            ops.pep508_dep(_SCENARIO, subdir=_SCENARIO_SUBDIR), _shared_marker(markers)
+        )
+        text = _prepend_to_pep508_array(text, table, key, [dep])
+    return text
 
 
 def _patch_pep508_arrays_for_poetry(text: str, parsed: dict[str, Any], ops: OpsSource) -> str:
@@ -1621,6 +1743,13 @@ def _patch_pyproject_poetry(
             line = f'{pkg} = {ops.poetry_dep_inline(subdir=subdir)}\n'
             for section in targets:
                 blocks[section] = blocks.get(section, '') + line
+        # Poetry locks the whole project at once, so an ops-scenario declared
+        # anywhere, or pulled in by ops[testing], is the one every group gets.
+        if 'testing' not in ops_extras and not _common.pkg_is_declared(parsed, _SCENARIO):
+            content = _add_scenario_to_pep508_arrays(content, parsed, ops)
+            for section, markers in _poetry_tables_needing_scenario(content, parsed):
+                inline = ops.poetry_dep_inline(subdir=_SCENARIO_SUBDIR, markers=markers)
+                blocks[section] = blocks.get(section, '') + f'{_SCENARIO} = {inline}\n'
 
     content = _inject_after_sections(content, blocks)
     try:
@@ -1633,6 +1762,57 @@ def _patch_pyproject_poetry(
             f'could not rewrite the ops dependency in place: {", ".join(unpatched)}'
         )
     return content
+
+
+def _poetry_tables_needing_scenario(
+    content: str, parsed: dict[str, Any]
+) -> list[tuple[str, str | None]]:
+    """The Poetry tables that declare a package that needs ``ops-scenario``.
+
+    Each comes with the ``markers`` of that declaration, if it has any. The
+    table names are as ``content`` spells them, which is what
+    :func:`_inject_after_sections` matches on.
+    """
+    found: dict[str, str | None] = {}
+    section = ''
+    for raw in content.splitlines():
+        header = _SECTION_HEADER_RE.match(raw)
+        if header:
+            section = header.group(1).strip()
+            continue
+        key, sep, _ = raw.partition('=')
+        if not sep or not _is_poetry_dep_section(section) or section in found:
+            continue
+        name = key.strip().strip('"').strip("'")
+        if _needs_scenario(name):
+            found[section] = _poetry_markers(parsed, section)
+    return list(found.items())
+
+
+def _poetry_markers(parsed: dict[str, Any], section: str) -> str | None:
+    """The ``markers`` of the package needing ``ops-scenario`` in the Poetry table ``section``."""
+    # tomllib reads the dotted table name, quotes and all, so it is the
+    # simplest way to find the table that ``section`` names.
+    try:
+        table: Any = tomllib.loads(f'[{section}]')
+    except tomllib.TOMLDecodeError:
+        return None
+    path: list[str] = []
+    while isinstance(table, dict) and len(table) == 1:
+        (only,) = table
+        path.append(str(only))
+        table = table[only]
+    spec: Any = parsed
+    for part in path:
+        spec = spec.get(part, {}) if isinstance(spec, dict) else {}
+    if not isinstance(spec, dict):
+        return None
+    for key, value in spec.items():
+        if _needs_scenario(str(key)) and isinstance(value, dict):
+            markers: Any = value.get('markers')
+            if isinstance(markers, str):
+                return markers.replace('"', "'")
+    return None
 
 
 def _pyproject_declares_poetry_pkg(content: str, pkg_name: str) -> bool:

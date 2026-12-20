@@ -2364,6 +2364,440 @@ def test_pyproject_uv_git_leaves_config_settings_alone(
         assert 'config-settings-package' not in _read(py)
 
 
+# ---- pytest-interface-tester needs ops-scenario ------------------------------
+#
+# pytest-interface-tester depends on ops-scenario, and every ops-scenario on
+# PyPI pins the matching ops release. With ops from a development source, the
+# resolver finds no ops-scenario that fits unless it comes from the same
+# source, even when the charm never declares it (canonical/hyrum#164).
+
+_SCENARIO_MAIN = f'ops-scenario @ {_MAIN_URL}#subdirectory=testing'
+_SCENARIO_BRANCH = f'ops-scenario @ {_BRANCH_URL}#subdirectory=testing'
+
+
+@pytest.mark.parametrize(
+    'tester',
+    [
+        'pytest-interface-tester==3.4.1',
+        'pytest_interface_tester==3.4.1',
+        'Pytest.Interface-Tester==3.4.1',
+        'pytest-interface-tester[dev]==3.4.1',
+    ],
+)
+def test_requirements_interface_tester_gets_scenario(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource, tester: str
+):
+    req = tmp_path / 'requirements.txt'
+    original = f'ops==3.8.1\n{tester}\n'
+    req.write_text(original)
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        assert _read(req) == f'{tester}\nops @ {_MAIN_URL}\n{_SCENARIO_MAIN}\n'
+    assert _read(req) == original
+
+
+def test_requirements_interface_tester_scenario_takes_its_marker(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource
+):
+    req = tmp_path / 'requirements.txt'
+    req.write_text('ops\npytest-interface-tester ; python_version >= "3.10"\n')
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        assert _read(req).splitlines()[-1] == f"{_SCENARIO_MAIN} ; python_version >= '3.10'"
+
+
+def test_requirements_interface_tester_with_declared_scenario_has_one(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource
+):
+    """The jimm-k8s-operator shape: everything pinned in one requirements.txt."""
+    req = tmp_path / 'requirements.txt'
+    req.write_text('ops==3.8.1\nops-scenario==8.8.1\npytest-interface-tester==3.4.1\n')
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        assert _read(req) == (
+            f'pytest-interface-tester==3.4.1\nops @ {_MAIN_URL}\n{_SCENARIO_MAIN}\n'
+        )
+
+
+def test_requirements_interface_tester_with_ops_testing_has_one(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource
+):
+    req = tmp_path / 'requirements.txt'
+    req.write_text('ops[testing]\npytest-interface-tester\n')
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        assert _read(req).count('ops-scenario') == 1
+
+
+def test_requirements_interface_tester_in_another_file(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource
+):
+    """The companion goes in the file that needs it, not the one with ops."""
+    req = tmp_path / 'requirements.txt'
+    req.write_text('ops\n')
+    unit = tmp_path / 'requirements-unit.txt'
+    unit.write_text('pytest\npytest-interface-tester\n')
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        assert _read(req) == f'ops @ {_MAIN_URL}\n'
+        assert _read(unit) == (
+            f'pytest\npytest-interface-tester\nops @ {_MAIN_URL}\n{_SCENARIO_MAIN}\n'
+        )
+
+
+def test_requirements_interface_tester_pypi_unchanged(
+    tmp_path: pathlib.Path, ops_pypi: patchers.OpsSource
+):
+    req = tmp_path / 'requirements.txt'
+    req.write_text('ops==3.8.1\npytest-interface-tester==3.4.1\n')
+    with patchers.OpsSourcePatcher(ops_pypi).apply(tmp_path):
+        assert _read(req) == 'pytest-interface-tester==3.4.1\nops==2.17.0\n'
+
+
+def test_tox_deps_interface_tester_gets_scenario(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource
+):
+    tox_ini = tmp_path / 'tox.ini'
+    tox_ini.write_text(
+        textwrap.dedent("""\
+            [testenv]
+            deps =
+                ops
+                unit: pytest_interface_tester ; python_version >= "3.10"
+                pytest
+        """)
+    )
+    (tmp_path / 'requirements.txt').write_text('requests\n')
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        assert _read(tox_ini).splitlines()[2:] == [
+            '    ops @ git+https://github.com/canonical/operator',
+            '    unit: pytest_interface_tester ; python_version >= "3.10"',
+            '    unit: ops-scenario @ git+https://github.com/canonical/operator'
+            "\\#subdirectory=testing ; python_version >= '3.10'",
+            '    pytest',
+        ]
+
+
+@pytest.mark.parametrize('companion', ['ops[testing]', 'ops-scenario==8.8.1'])
+def test_tox_deps_interface_tester_with_scenario_has_one(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource, companion: str
+):
+    tox_ini = tmp_path / 'tox.ini'
+    tox_ini.write_text(f'[testenv]\ndeps =\n    pytest-interface-tester\n    {companion}\n')
+    (tmp_path / 'requirements.txt').write_text('requests\n')
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        assert _read(tox_ini).count('ops-scenario') == 1
+
+
+def test_tox_deps_interface_tester_pypi_unchanged(
+    tmp_path: pathlib.Path, ops_pypi: patchers.OpsSource
+):
+    tox_ini = tmp_path / 'tox.ini'
+    original = '[testenv]\ndeps =\n    ops\n    pytest-interface-tester\n'
+    tox_ini.write_text(original)
+    (tmp_path / 'requirements.txt').write_text('requests\n')
+    with patchers.OpsSourcePatcher(ops_pypi).apply(tmp_path):
+        assert 'ops-scenario' not in _read(tox_ini)
+
+
+def test_tox_included_requirements_with_interface_tester_patched(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr('hyrum._patchers.ops_source.run_lock', lambda *a, **kw: None)
+    (tmp_path / 'pyproject.toml').write_text(
+        '[project]\nname = "c"\nversion = "0"\ndependencies = ["ops"]\n'
+    )
+    (tmp_path / 'tox.ini').write_text(
+        '[testenv:unit]\ndeps =\n    -r {toxinidir}/test-requirements.txt\n'
+    )
+    test_reqs = tmp_path / 'test-requirements.txt'
+    test_reqs.write_text('pytest-interface-tester\n')
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        assert _read(test_reqs) == (
+            f'pytest-interface-tester\nops @ {_MAIN_URL}\n{_SCENARIO_MAIN}\n'
+        )
+    assert _read(test_reqs) == 'pytest-interface-tester\n'
+
+
+_POETRY_KUBEFLOW = textwrap.dedent("""\
+    [tool.poetry]
+    package-mode = false
+
+    [tool.poetry.group.charm.dependencies]
+    ops = "^2.17.1"
+
+    [tool.poetry.group.unit.dependencies]
+    ops = "^2.17.1"
+    pytest = "^8.3.4"
+    pytest-interface-tester = "^3.3.1"
+""")
+
+
+def test_pyproject_poetry_interface_tester_gets_scenario(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource, monkeypatch: pytest.MonkeyPatch
+):
+    """The kubeflow-profiles-operator and mlmd-operator shape."""
+    monkeypatch.setattr('hyrum._patchers.ops_source.run_lock', lambda *a, **kw: None)
+    py = tmp_path / 'pyproject.toml'
+    py.write_text(_POETRY_KUBEFLOW)
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        poetry = tomllib.loads(_read(py))['tool']['poetry']
+        assert 'ops-scenario' not in poetry['group']['charm']['dependencies']
+        assert poetry['group']['unit']['dependencies']['ops-scenario'] == {
+            'git': 'https://github.com/canonical/operator',
+            'subdirectory': 'testing',
+        }
+    assert _read(py) == _POETRY_KUBEFLOW
+
+
+@pytest.mark.parametrize(
+    ('declaration', 'markers'),
+    [
+        ('pytest-interface-tester = "^3"', None),
+        ('pytest_interface_tester = "^3"', None),
+        ('"Pytest.Interface.Tester" = "^3"', None),
+        ('pytest-interface-tester = { version = "^3", extras = ["dev"] }', None),
+        (
+            'pytest-interface-tester = '
+            """{ version = "^3", markers = 'python_version >= "3.10"' }""",
+            "python_version >= '3.10'",
+        ),
+    ],
+)
+def test_pyproject_poetry_interface_tester_in_another_group(
+    tmp_path: pathlib.Path,
+    ops_branch: patchers.OpsSource,
+    monkeypatch: pytest.MonkeyPatch,
+    declaration: str,
+    markers: str | None,
+):
+    monkeypatch.setattr('hyrum._patchers.ops_source.run_lock', lambda *a, **kw: None)
+    py = tmp_path / 'pyproject.toml'
+    py.write_text(
+        textwrap.dedent(f"""\
+            [tool.poetry]
+            package-mode = false
+
+            [tool.poetry.dependencies]
+            python = "^3.10"
+            ops = "^2.17"
+
+            [tool.poetry.group."unit-tests".dependencies]
+            pytest = "*"
+            {declaration}
+        """)
+    )
+    with patchers.OpsSourcePatcher(ops_branch).apply(tmp_path):
+        poetry = tomllib.loads(_read(py))['tool']['poetry']
+        assert 'ops-scenario' not in poetry['dependencies']
+        expected = {
+            'git': 'https://github.com/canonical/operator',
+            'rev': 'fix/X',
+            'subdirectory': 'testing',
+        }
+        if markers is not None:
+            expected['markers'] = markers
+        assert poetry['group']['unit-tests']['dependencies']['ops-scenario'] == expected
+
+
+@pytest.mark.parametrize(
+    'extra',
+    [
+        '[tool.poetry.group.unit.dependencies]\nops-scenario = "^8"\n',
+        '[tool.poetry.group.lint.dependencies]\nops_scenario = "^8"\n',
+        '[dependency-groups]\nunit = ["ops-scenario>=8"]\n',
+    ],
+)
+def test_pyproject_poetry_interface_tester_with_declared_scenario(
+    tmp_path: pathlib.Path,
+    ops_main: patchers.OpsSource,
+    monkeypatch: pytest.MonkeyPatch,
+    extra: str,
+):
+    """A charm that declares ops-scenario anywhere gets no second entry."""
+    monkeypatch.setattr('hyrum._patchers.ops_source.run_lock', lambda *a, **kw: None)
+    py = tmp_path / 'pyproject.toml'
+    py.write_text(
+        '[tool.poetry]\npackage-mode = false\n\n'
+        '[tool.poetry.dependencies]\nops = "^2.17"\n\n'
+        '[tool.poetry.group.test.dependencies]\npytest-interface-tester = "^3"\n\n' + extra
+    )
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        poetry = tomllib.loads(_read(py))['tool']['poetry']
+        assert 'ops-scenario' not in poetry['group']['test']['dependencies']
+
+
+def test_pyproject_poetry_interface_tester_with_ops_testing(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr('hyrum._patchers.ops_source.run_lock', lambda *a, **kw: None)
+    py = tmp_path / 'pyproject.toml'
+    py.write_text(
+        '[tool.poetry]\npackage-mode = false\n\n'
+        '[tool.poetry.dependencies]\nops = { version = "^2.17", extras = ["testing"] }\n\n'
+        '[tool.poetry.group.test.dependencies]\npytest-interface-tester = "^3"\n'
+    )
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        assert _read(py).count('ops-scenario') == 1
+
+
+def test_pyproject_poetry_interface_tester_in_pep508_array(
+    tmp_path: pathlib.Path, ops_branch: patchers.OpsSource, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr('hyrum._patchers.ops_source.run_lock', lambda *a, **kw: None)
+    py = tmp_path / 'pyproject.toml'
+    py.write_text(
+        textwrap.dedent("""\
+            [project]
+            name = "c"
+            dependencies = ["ops>=2.17"]
+
+            [dependency-groups]
+            unit = ["pytest", "pytest-interface-tester>=3 ; python_version >= '3.10'"]
+
+            [tool.poetry]
+            package-mode = false
+        """)
+    )
+    with patchers.OpsSourcePatcher(ops_branch).apply(tmp_path):
+        parsed = tomllib.loads(_read(py))
+        assert parsed['project']['dependencies'] == [f'ops @ {_BRANCH_URL}']
+        assert parsed['dependency-groups']['unit'] == [
+            f"{_SCENARIO_BRANCH} ; python_version >= '3.10'",
+            'pytest',
+            "pytest-interface-tester>=3 ; python_version >= '3.10'",
+        ]
+        assert 'ops-scenario' not in parsed['tool']['poetry'].get('dependencies', {})
+
+
+def test_pyproject_poetry_interface_tester_pypi_unchanged(
+    tmp_path: pathlib.Path, ops_pypi: patchers.OpsSource, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr('hyrum._patchers.ops_source.run_lock', lambda *a, **kw: None)
+    py = tmp_path / 'pyproject.toml'
+    py.write_text(_POETRY_KUBEFLOW)
+    with patchers.OpsSourcePatcher(ops_pypi).apply(tmp_path):
+        assert 'ops-scenario' not in _read(py)
+
+
+_UV_WITH_TESTER = textwrap.dedent("""\
+    [project]
+    name = "c"
+    version = "0"
+    requires-python = ">=3.10"
+    dependencies = [
+      "ops>=2.17",
+    ]
+
+    [dependency-groups]
+    unit = [
+      "pytest",
+      "Pytest_Interface_Tester>=3 ; python_version >= '3.10'",
+    ]
+
+    [tool.uv]
+""")
+
+
+def test_pyproject_uv_interface_tester_group_gets_scenario(
+    tmp_path: pathlib.Path, ops_branch: patchers.OpsSource
+):
+    """tox-uv's ``uv pip install`` of the group must not take ops-scenario from PyPI."""
+    py = tmp_path / 'pyproject.toml'
+    py.write_text(_UV_WITH_TESTER)
+    with patchers.OpsSourcePatcher(ops_branch).apply(tmp_path):
+        parsed = tomllib.loads(_read(py))
+        assert parsed['dependency-groups']['unit'] == [
+            f"{_SCENARIO_BRANCH} ; python_version >= '3.10'",
+            'pytest',
+            "Pytest_Interface_Tester>=3 ; python_version >= '3.10'",
+        ]
+        assert parsed['project']['dependencies'].count(_SCENARIO_BRANCH) == 1
+
+
+def test_pyproject_uv_interface_tester_beside_ops_has_one(
+    tmp_path: pathlib.Path, ops_branch: patchers.OpsSource
+):
+    py = tmp_path / 'pyproject.toml'
+    py.write_text(
+        textwrap.dedent("""\
+            [project]
+            name = "c"
+            version = "0"
+            requires-python = ">=3.10"
+            dependencies = ["ops>=2.17", "pytest-interface-tester>=3"]
+
+            [tool.uv]
+        """)
+    )
+    with patchers.OpsSourcePatcher(ops_branch).apply(tmp_path):
+        deps = tomllib.loads(_read(py))['project']['dependencies']
+        assert [d for d in deps if d.startswith('ops-scenario')] == [_SCENARIO_BRANCH]
+
+
+def test_pyproject_uv_interface_tester_pypi_unchanged(
+    tmp_path: pathlib.Path, ops_pypi: patchers.OpsSource
+):
+    py = tmp_path / 'pyproject.toml'
+    py.write_text(_UV_WITH_TESTER)
+    with patchers.OpsSourcePatcher(ops_pypi).apply(tmp_path):
+        assert 'ops-scenario' not in _read(py)
+
+
+def test_pyproject_pep621_interface_tester_gets_scenario(
+    tmp_path: pathlib.Path, ops_main: patchers.OpsSource
+):
+    py = tmp_path / 'pyproject.toml'
+    py.write_text(
+        textwrap.dedent("""\
+            [project]
+            name = "c"
+            version = "0"
+            dependencies = ["ops>=2.17"]
+
+            [project.optional-dependencies]
+            unit = ["pytest-interface-tester>=3"]
+        """)
+    )
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        parsed = tomllib.loads(_read(py))
+        assert parsed['project']['dependencies'] == [f'ops @ {_MAIN_URL}']
+        assert parsed['project']['optional-dependencies']['unit'] == [
+            _SCENARIO_MAIN,
+            'pytest-interface-tester>=3',
+        ]
+
+
+@pytest.mark.parametrize(
+    ('files', 'scenarios'),
+    [
+        ({'requirements.txt': 'ops==2.17\npytest\n'}, 0),
+        (
+            {
+                'requirements.txt': 'requests\n',
+                'tox.ini': '[testenv]\ndeps =\n    ops[testing]\n    pytest\n',
+            },
+            1,
+        ),
+        (
+            {'pyproject.toml': _POETRY_KUBEFLOW.replace('pytest-interface-tester', 'pytest-mock')},
+            0,
+        ),
+        # uv hoists the companions into the array with ops and into the sources.
+        ({'pyproject.toml': _UV_WITH_TESTER.replace('Pytest_Interface_Tester', 'pytest-mock')}, 2),
+    ],
+)
+def test_interface_tester_absent_no_scenario_added(
+    tmp_path: pathlib.Path,
+    ops_main: patchers.OpsSource,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str],
+    scenarios: int,
+):
+    """Without pytest-interface-tester, nothing gains an ops-scenario it didn't have."""
+    monkeypatch.setattr('hyrum._patchers.ops_source.run_lock', lambda *a, **kw: None)
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    with patchers.OpsSourcePatcher(ops_main).apply(tmp_path):
+        patched = ''.join(_read(tmp_path / name) for name in files)
+        assert patched.count('ops-scenario') == scenarios
+
+
 # ---- error paths -------------------------------------------------------------
 
 

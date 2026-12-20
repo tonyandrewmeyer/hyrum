@@ -46,6 +46,8 @@ When a charm uses the `testing` or `tracing` extras of `ops`, the patcher also r
 
 Both are sourced from the same git ref as `ops` itself. No extra flags are needed; the patcher detects the extras automatically.
 
+When a charm depends on `pytest-interface-tester`, the patcher also adds `ops-scenario` from the same source, next to the `pytest-interface-tester` declaration. This is needed even if the charm doesn't declare `ops-scenario` itself, because each `ops-scenario` release on PyPI requires the matching `ops` release. The patcher only finds `pytest-interface-tester` where the charm declares it directly.
+
 ## Lockfile regeneration
 
 When patching a charm that uses Poetry or uv (detected by the presence of `poetry.lock` or `uv.lock`), hyrum regenerates the lockfile so the dependency graph is consistent with the new source.
